@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16...3.28)
 
-project(gpu-clean-output VERSION 1.0.0 LANGUAGES C CXX)
+project(gpu-clean-output VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,11 +23,17 @@ add_library(gpu-clean-output MODULE
 )
 
 if(WIN32)
+    configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/version.rc.in
+        ${CMAKE_CURRENT_BINARY_DIR}/version.rc
+        @ONLY
+    )
     target_sources(gpu-clean-output PRIVATE
         src/special-display-manager.hpp
         src/special-display-manager.cpp
         src/d3d11-output-renderer.hpp
         src/d3d11-output-renderer.cpp
+        ${CMAKE_CURRENT_BINARY_DIR}/version.rc
     )
 else()
     find_package(PkgConfig REQUIRED)
