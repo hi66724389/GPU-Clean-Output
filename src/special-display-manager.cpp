@@ -12,12 +12,18 @@ using namespace winrt::Windows::Devices::Display;
 using namespace winrt::Windows::Devices::Display::Core;
 using namespace winrt::Windows::Graphics::DirectX;
 
-SpecialDisplayManager::SpecialDisplayManager() {
+namespace {
+void EnsureWinRTApartment() {
     try {
         winrt::init_apartment();
     } catch (...) {
-        // Apartment already initialized on this thread (e.g. Qt UI STA)
+        // Apartment already initialized on this thread (e.g. Qt UI STA or worker MTA)
     }
+}
+} // namespace
+
+SpecialDisplayManager::SpecialDisplayManager() {
+    // Do NOT call winrt::init_apartment() here: global static constructors run under DllMain loader lock.
 }
 
 SpecialDisplayManager::~SpecialDisplayManager() {
@@ -25,6 +31,7 @@ SpecialDisplayManager::~SpecialDisplayManager() {
 }
 
 std::vector<DisplayTargetInfo> SpecialDisplayManager::EnumerateSpecializedDisplays() {
+    EnsureWinRTApartment();
     std::vector<DisplayTargetInfo> result;
     try {
         if (!display_manager_) {
@@ -60,6 +67,7 @@ std::vector<DisplayTargetInfo> SpecialDisplayManager::EnumerateSpecializedDispla
 }
 
 bool SpecialDisplayManager::Initialize(const std::string &target_id) {
+    EnsureWinRTApartment();
     try {
         blog(LOG_INFO, "[GPU-Clean-Output] Initializing DisplayManager...");
         if (!display_manager_) {
@@ -342,6 +350,10 @@ void SpecialDisplayManager::PresentScanout(uint32_t bufferIndex, uint64_t fenceV
 
 void SpecialDisplayManager::Release() {
     std::lock_guard<std::mutex> lock(render_mutex_);
+    const bool had_state = (display_manager_ != nullptr || target_ != nullptr || display_device_ != nullptr);
+    if (!had_state) {
+        return;
+    }
     
     // Turn off physical HDMI timing scanout by applying empty unattached DisplayState
     try {

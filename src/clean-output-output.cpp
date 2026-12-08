@@ -133,15 +133,17 @@ bool DisplayOutputSlot::Start() {
 void DisplayOutputSlot::StopPipelineInternal() {
     UpdateShowingSource(nullptr);
 
-    obs_enter_graphics();
-    if (pvw_texrender) {
-        gs_texrender_destroy(pvw_texrender);
-        pvw_texrender = nullptr;
+    if (pvw_texrender || (renderer && renderer->HasStagesurf())) {
+        obs_enter_graphics();
+        if (pvw_texrender) {
+            gs_texrender_destroy(pvw_texrender);
+            pvw_texrender = nullptr;
+        }
+        if (renderer) {
+            renderer->DestroyStagesurf();
+        }
+        obs_leave_graphics();
     }
-    if (renderer) {
-        renderer->DestroyStagesurf();
-    }
-    obs_leave_graphics();
 
     if (renderer) {
         renderer->Cleanup();
@@ -153,6 +155,9 @@ void DisplayOutputSlot::StopPipelineInternal() {
 }
 
 void DisplayOutputSlot::Stop() {
+    const bool was_active = active || thread_running.load() || pvw_texrender != nullptr ||
+                            (renderer && renderer->HasStagesurf()) ||
+                            (display_manager && display_manager->HasSpecializedDisplay());
     active = false;
     is_degraded = false;
 
@@ -164,8 +169,10 @@ void DisplayOutputSlot::Stop() {
         }
     }
 
-    StopPipelineInternal();
-    blog(LOG_INFO, "[GPU-Clean-Output] Slot %d stopped.", index + 1);
+    if (was_active) {
+        StopPipelineInternal();
+        blog(LOG_INFO, "[GPU-Clean-Output] Slot %d stopped.", index + 1);
+    }
 }
 
 void DisplayOutputSlot::WorkerThreadLoop() {
@@ -350,11 +357,26 @@ bool CleanOutputContext::Start() {
 }
 
 void CleanOutputContext::Stop() {
+    if (!active_ && !stopping_) {
+        bool any_slot_running = false;
+        for (const auto &slot : slots_) {
+            if (slot.active || slot.thread_running.load() || slot.pvw_texrender != nullptr) {
+                any_slot_running = true;
+                break;
+            }
+        }
+        if (!any_slot_running) {
+            return;
+        }
+    }
+
     stopping_ = true;
 
-    obs_enter_graphics();
-    obs_remove_main_rendered_callback(clean_output_main_rendered, this);
-    obs_leave_graphics();
+    if (active_) {
+        obs_enter_graphics();
+        obs_remove_main_rendered_callback(clean_output_main_rendered, this);
+        obs_leave_graphics();
+    }
 
     for (auto &slot : slots_) {
         slot.Stop();

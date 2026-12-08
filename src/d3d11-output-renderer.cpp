@@ -144,6 +144,7 @@ void D3D11OutputRenderer::CleanupSharedTextures() {
 }
 
 void D3D11OutputRenderer::Cleanup() {
+    const bool was_initialized = (device_ != nullptr);
     {
         std::lock_guard<std::mutex> lock(shared_pool_mutex_);
         CleanupSharedTextures();
@@ -190,7 +191,9 @@ void D3D11OutputRenderer::Cleanup() {
     device_ = nullptr;
     same_adapter_ = false;
     use_cpu_path_.store(false, std::memory_order_relaxed);
-    blog(LOG_INFO, "[GPU-Clean-Output] D3D11OutputRenderer cleaned up.");
+    if (was_initialized) {
+        blog(LOG_INFO, "[GPU-Clean-Output] D3D11OutputRenderer cleaned up.");
+    }
 }
 
 void D3D11OutputRenderer::DestroyStagesurf() {

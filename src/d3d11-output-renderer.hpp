@@ -54,6 +54,7 @@ public:
 
     // Destroy stagesurf (must be called in OBS GS context)
     void DestroyStagesurf();
+    bool HasStagesurf() const { return stagesurf_ != nullptr; }
 
     bool IsDeviceRemoved() const;
 
@@ -156,6 +157,7 @@ public:
     bool CopyFrameToScanout(gs_texture_t *texture);
     void Cleanup();
     void DestroyStagesurf();
+    bool HasStagesurf() const { return stagesurf_ != nullptr; }
     bool IsDeviceRemoved() const { return false; }
 private:
     SpecialDisplayManager *manager_{nullptr};

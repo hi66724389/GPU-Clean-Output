@@ -6,8 +6,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enforce MSVC flags
+# Enforce MSVC flags & static CRT so Release DLL does not fail on older VC++ redistributables
 if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/EHsc /permissive- /W4 /utf-8)
     add_definitions(-DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 endif()
