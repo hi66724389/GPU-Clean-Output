@@ -2,6 +2,7 @@
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 #include <graphics/vec4.h>
+#include <cstring>
 
 // Global singleton instance for clean output management
 CleanOutputContext g_clean_output;
@@ -541,57 +542,127 @@ static void clean_output_get_defaults(obs_data_t *settings) {
     }
 }
 
+static bool on_slot_target_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings) {
+    if (!props || !settings) return false;
+
+    bool changed = false;
+    for (size_t i = 0; i < MAX_DISPLAY_SLOTS; ++i) {
+        char target_key[32];
+        char source_key[32];
+        snprintf(target_key, sizeof(target_key), "out%zu_target", i + 1);
+        snprintf(source_key, sizeof(source_key), "out%zu_source", i + 1);
+
+        const char *target_val = obs_data_get_string(settings, target_key);
+        const bool enabled = (target_val && target_val[0] != '\0' && strcmp(target_val, "none") != 0);
+
+        obs_property_t *source_prop = obs_properties_get(props, source_key);
+        if (source_prop && obs_property_visible(source_prop) != enabled) {
+            obs_property_set_visible(source_prop, enabled);
+            changed = true;
+        }
+
+#ifndef _WIN32
+        char width_key[32], height_key[32], refresh_key[32];
+        snprintf(width_key, sizeof(width_key), "out%zu_width", i + 1);
+        snprintf(height_key, sizeof(height_key), "out%zu_height", i + 1);
+        snprintf(refresh_key, sizeof(refresh_key), "out%zu_refresh", i + 1);
+
+        for (const char *key : { width_key, height_key, refresh_key }) {
+            obs_property_t *p = obs_properties_get(props, key);
+            if (p && obs_property_visible(p) != enabled) {
+                obs_property_set_visible(p, enabled);
+                changed = true;
+            }
+        }
+#endif
+    }
+
+    return changed;
+}
+
 static obs_properties_t *clean_output_get_properties(void *) {
     obs_properties_t *props = obs_properties_create();
 
     try {
-        obs_properties_add_bool(props, "active", "Enable Direct Output (啟動硬體直輸出)");
-
         SpecialDisplayManager mgr;
         auto displays = mgr.EnumerateSpecializedDisplays();
 
+        // General settings group
+        obs_properties_t *general_group = obs_properties_create();
+        obs_properties_add_bool(general_group, "active", "Enable Direct Output (啟動硬體直輸出)");
+
+        char status_text[256];
+        if (displays.empty()) {
+#ifdef _WIN32
+            snprintf(status_text, sizeof(status_text),
+                "No Specialized Display detected. Please enable \"Remove display from desktop\" in Windows Display Settings first.\n"
+                "未偵測到專屬顯示器，請先於 Windows 顯示設定中開啟「從桌面移除顯示器」。");
+#else
+            snprintf(status_text, sizeof(status_text),
+                "No leasable Wayland DRM display detected.\n"
+                "未偵測到可租用的 Wayland DRM 顯示器。");
+#endif
+            obs_property_t *info = obs_properties_add_text(general_group, "display_status", status_text, OBS_TEXT_INFO);
+            obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
+        } else {
+            snprintf(status_text, sizeof(status_text),
+                "Detected %zu Specialized Display(s) (已偵測到 %zu 個專屬顯示器)",
+                displays.size(), displays.size());
+            obs_property_t *info = obs_properties_add_text(general_group, "display_status", status_text, OBS_TEXT_INFO);
+            obs_property_text_set_info_type(info, OBS_TEXT_INFO_NORMAL);
+        }
+
+        obs_properties_add_group(props, "general_group", "General (一般設定)", OBS_GROUP_NORMAL, general_group);
+
+        // Per-output grouped panels
         for (size_t i = 0; i < MAX_DISPLAY_SLOTS; ++i) {
+            char group_key[32];
+            char group_title[64];
             char target_key[32];
             char source_key[32];
-            char target_label[64];
-            char source_label[64];
 
+            snprintf(group_key, sizeof(group_key), "out%zu_group", i + 1);
+            snprintf(group_title, sizeof(group_title), "Output %zu (輸出 %zu)", i + 1, i + 1);
             snprintf(target_key, sizeof(target_key), "out%zu_target", i + 1);
             snprintf(source_key, sizeof(source_key), "out%zu_source", i + 1);
-            snprintf(target_label, sizeof(target_label), "Target Specialized Display %zu (目標螢幕 %zu)", i + 1, i + 1);
-            snprintf(source_label, sizeof(source_label), "Source Output %zu (畫面訊號 %zu)", i + 1, i + 1);
+
+            obs_properties_t *slot_group = obs_properties_create();
 
             obs_property_t *monitor_list = obs_properties_add_list(
-                props, target_key, target_label,
+                slot_group, target_key, "Target Display (目標螢幕)",
                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
             );
 
             obs_property_list_add_string(monitor_list, "None / Disabled (無輸出)", "none");
-            obs_property_list_add_string(monitor_list, "Auto-Detect First Specialized Display", "auto");
+            obs_property_list_add_string(monitor_list, "Auto-Detect First Display (自動偵測第一個專屬螢幕)", "auto");
 
-            if (!displays.empty()) {
-                for (auto const& disp : displays) {
-                    obs_property_list_add_string(monitor_list, disp.name.c_str(), disp.id.c_str());
-                }
+            for (auto const& disp : displays) {
+                obs_property_list_add_string(monitor_list, disp.name.c_str(), disp.id.c_str());
             }
 
+            obs_property_set_modified_callback(monitor_list, on_slot_target_modified);
+
             obs_property_t *source_list = obs_properties_add_list(
-                props, source_key, source_label,
+                slot_group, source_key, "Signal Source (畫面訊號)",
                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
             );
             obs_property_list_add_string(source_list, "Program (PGM 主畫面)", "pgm");
             obs_property_list_add_string(source_list, "Preview (PVW 預覽畫面)", "pvw");
 
+#ifndef _WIN32
             char width_key[32], height_key[32], refresh_key[32];
             snprintf(width_key, sizeof(width_key), "out%zu_width", i + 1);
             snprintf(height_key, sizeof(height_key), "out%zu_height", i + 1);
             snprintf(refresh_key, sizeof(refresh_key), "out%zu_refresh", i + 1);
-            obs_properties_add_int(props, width_key, "Lease width (0 = monitor default)",
+            obs_properties_add_int(slot_group, width_key, "Lease Width (寬度，0 = 預設)",
                                    0, 16384, 1);
-            obs_properties_add_int(props, height_key, "Lease height (0 = monitor default)",
+            obs_properties_add_int(slot_group, height_key, "Lease Height (高度，0 = 預設)",
                                    0, 16384, 1);
-            obs_properties_add_int(props, refresh_key, "Lease refresh rate (Hz, 0 = default)",
+            obs_properties_add_int(slot_group, refresh_key, "Lease Refresh Rate Hz (更新率，0 = 預設)",
                                    0, 1000, 1);
+#endif
+
+            obs_properties_add_group(props, group_key, group_title, OBS_GROUP_NORMAL, slot_group);
         }
     } catch (...) {}
 
