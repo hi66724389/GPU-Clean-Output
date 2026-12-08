@@ -11,12 +11,14 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
+#include <array>
 #include <memory>
 #include <vector>
 #include <string>
 #include <optional>
 #include <mutex>
 
+constexpr size_t SCANOUT_BUFFER_COUNT = 2;
 
 struct DisplayTargetInfo {
     std::string id;
@@ -36,15 +38,17 @@ public:
     // Initializes WinRT DisplayManager and targets a specific specialized display by ID (or auto if empty)
     bool Initialize(const std::string &target_id = "");
 
-    // Acquires and locks the specialized display target and creates hardware scanout
+    // Acquires and locks the specialized display target and creates double-buffered hardware scanout
     bool TryApplyAndLock(
-        winrt::Windows::Graphics::DirectX::DirectXPixelFormat format = 
+        winrt::Windows::Graphics::DirectX::DirectXPixelFormat format =
             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized
     );
 
+    // Import shared D3D11 fence NT handle as a WinRT DisplayFence for GPU-to-Scanout synchronization
+    bool ImportFence(HANDLE fenceSharedHandle);
 
-    // Submit frame task to hardware scanout
-    void PresentScanout();
+    // Submit synchronized frame task to hardware scanout and wait for VBlank
+    void PresentScanout(uint32_t bufferIndex = 0, uint64_t fenceValue = 0);
 
     // Releases display ownership
     void Release();
@@ -54,7 +58,11 @@ public:
     winrt::Windows::Devices::Display::Core::DisplayTarget GetTarget() const { return target_; }
     winrt::Windows::Devices::Display::Core::DisplayDevice GetDisplayDevice() const { return display_device_; }
     winrt::Windows::Devices::Display::Core::DisplayState GetDisplayState() const { return display_state_; }
-    HANDLE GetSurfaceSharedHandle() const { return surface_shared_handle_; }
+    HANDLE GetSurfaceSharedHandle(size_t index = 0) const {
+        return index < SCANOUT_BUFFER_COUNT ? surface_shared_handles_[index] : NULL;
+    }
+    size_t GetSurfaceCount() const { return SCANOUT_BUFFER_COUNT; }
+    winrt::Windows::Graphics::DirectX::DirectXPixelFormat GetPixelFormat() const { return pixel_format_; }
 
     uint32_t GetWidth() const { return width_; }
     uint32_t GetHeight() const { return height_; }
@@ -69,11 +77,15 @@ private:
     winrt::Windows::Devices::Display::Core::DisplayDevice display_device_{ nullptr };
     winrt::Windows::Devices::Display::Core::DisplayState display_state_{ nullptr };
     winrt::Windows::Devices::Display::Core::DisplayPath path_{ nullptr };
-    winrt::Windows::Devices::Display::Core::DisplaySurface surface_{ nullptr };
-    winrt::Windows::Devices::Display::Core::DisplayScanout scanout_{ nullptr };
+    winrt::Windows::Devices::Display::Core::DisplaySource scanout_source_{ nullptr };
+    std::array<winrt::Windows::Devices::Display::Core::DisplaySurface, SCANOUT_BUFFER_COUNT> surfaces_{ nullptr, nullptr };
+    std::array<winrt::Windows::Devices::Display::Core::DisplayScanout, SCANOUT_BUFFER_COUNT> scanouts_{ nullptr, nullptr };
     winrt::Windows::Devices::Display::Core::DisplayTaskPool task_pool_{ nullptr };
-    winrt::Windows::Devices::Display::Core::DisplayTask task_{ nullptr };
-    HANDLE surface_shared_handle_{ NULL };
+    winrt::Windows::Devices::Display::Core::DisplayFence display_fence_{ nullptr };
+    std::array<HANDLE, SCANOUT_BUFFER_COUNT> surface_shared_handles_{ NULL, NULL };
+    winrt::Windows::Graphics::DirectX::DirectXPixelFormat pixel_format_{
+        winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized
+    };
     winrt::com_ptr<IDXGIFactory4> dxgi_factory_;
     winrt::com_ptr<IDXGIAdapter> dxgi_adapter_;
     mutable std::mutex render_mutex_;

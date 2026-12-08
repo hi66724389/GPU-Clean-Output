@@ -1,13 +1,14 @@
 cmake_minimum_required(VERSION 3.16...3.28)
 
-project(gpu-clean-output VERSION 1.0.1 LANGUAGES C CXX)
+project(gpu-clean-output VERSION 1.0.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enforce MSVC flags
+# Enforce MSVC flags & static CRT so Release DLL does not fail on older VC++ redistributables
 if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/EHsc /permissive- /W4 /utf-8)
     add_definitions(-DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 endif()
@@ -130,6 +131,7 @@ endif()
 if(WIN32)
     target_link_libraries(gpu-clean-output PRIVATE
         d3d11.lib
+        d3dcompiler.lib
         dxgi.lib
         dxguid.lib
         windowsapp.lib

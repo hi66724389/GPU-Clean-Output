@@ -2,6 +2,7 @@
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 #include <graphics/vec4.h>
+#include <cstring>
 
 // Global singleton instance for clean output management
 CleanOutputContext g_clean_output;
@@ -71,12 +72,34 @@ bool DisplayOutputSlot::Start() {
         return false;
     }
 
-    HANDLE surface_handle = display_manager->GetSurfaceSharedHandle();
-    if (!surface_handle || !renderer->BindScanoutTarget(surface_handle)) {
-        blog(LOG_ERROR, "[GPU-Clean-Output] Slot %d: Failed to bind scanout target", index + 1);
+    const size_t surface_count = display_manager->GetSurfaceCount();
+    HANDLE surface_handles[SCANOUT_BUFFER_COUNT] = {};
+    bool handles_ok = (surface_count > 0 && surface_count <= SCANOUT_BUFFER_COUNT);
+    for (size_t i = 0; handles_ok && i < surface_count; ++i) {
+        surface_handles[i] = display_manager->GetSurfaceSharedHandle(i);
+        if (!surface_handles[i]) {
+            handles_ok = false;
+        }
+    }
+
+    if (!handles_ok || !renderer->BindScanoutTargets(surface_handles, surface_count)) {
+        blog(LOG_ERROR, "[GPU-Clean-Output] Slot %d: Failed to bind double-buffered scanout targets", index + 1);
         renderer->Cleanup();
         display_manager->Release();
         return false;
+    }
+
+    HANDLE fence_handle = renderer->GetScanoutFenceHandle();
+    if (fence_handle) {
+        display_manager->ImportFence(fence_handle);
+    }
+
+    // Enter OBS graphics context so gs_get_device_obj() is valid even when Start() is triggered from Qt UI thread
+    obs_enter_graphics();
+    bool gpu_shared_ok = renderer->InitializeGPUSharedTexture();
+    obs_leave_graphics();
+    if (!gpu_shared_ok) {
+        blog(LOG_INFO, "[GPU-Clean-Output] Slot %d: Using safe CPU-staged -> GPU 3D RTV scanout path.", index + 1);
     }
 #else
     if (!display_manager->TryApplyAndLock(mode_width, mode_height, mode_refresh_millihertz)) {
@@ -90,12 +113,12 @@ bool DisplayOutputSlot::Start() {
         display_manager->Release();
         return false;
     }
-#endif
 
     // Initialize GPU Zero-Copy Shared Surface
     if (!renderer->InitializeGPUSharedTexture()) {
         blog(LOG_WARNING, "[GPU-Clean-Output] Slot %d: GPU Zero-Copy texture init warning, using staging fallback.", index + 1);
     }
+#endif
 
     // Launch Consumer worker thread
     thread_running = true;
@@ -111,15 +134,17 @@ bool DisplayOutputSlot::Start() {
 void DisplayOutputSlot::StopPipelineInternal() {
     UpdateShowingSource(nullptr);
 
-    obs_enter_graphics();
-    if (pvw_texrender) {
-        gs_texrender_destroy(pvw_texrender);
-        pvw_texrender = nullptr;
+    if (pvw_texrender || (renderer && renderer->HasStagesurf())) {
+        obs_enter_graphics();
+        if (pvw_texrender) {
+            gs_texrender_destroy(pvw_texrender);
+            pvw_texrender = nullptr;
+        }
+        if (renderer) {
+            renderer->DestroyStagesurf();
+        }
+        obs_leave_graphics();
     }
-    if (renderer) {
-        renderer->DestroyStagesurf();
-    }
-    obs_leave_graphics();
 
     if (renderer) {
         renderer->Cleanup();
@@ -131,6 +156,9 @@ void DisplayOutputSlot::StopPipelineInternal() {
 }
 
 void DisplayOutputSlot::Stop() {
+    const bool was_active = active || thread_running.load() || pvw_texrender != nullptr ||
+                            (renderer && renderer->HasStagesurf()) ||
+                            (display_manager && display_manager->HasSpecializedDisplay());
     active = false;
     is_degraded = false;
 
@@ -142,11 +170,20 @@ void DisplayOutputSlot::Stop() {
         }
     }
 
-    StopPipelineInternal();
-    blog(LOG_INFO, "[GPU-Clean-Output] Slot %d stopped.", index + 1);
+    if (was_active) {
+        StopPipelineInternal();
+        blog(LOG_INFO, "[GPU-Clean-Output] Slot %d stopped.", index + 1);
+    }
 }
 
 void DisplayOutputSlot::WorkerThreadLoop() {
+#ifdef _WIN32
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+        // Apartment already initialized on this thread
+    }
+#endif
     blog(LOG_INFO, "[GPU-Clean-Output] Slot %d ultra-low latency consumer thread started.", index + 1);
 
     while (thread_running) {
@@ -177,9 +214,17 @@ void DisplayOutputSlot::WorkerThreadLoop() {
                 break;
             }
 
+#ifdef _WIN32
+            uint32_t buffer_idx = 0;
+            uint64_t fence_val = 0;
+            if (renderer->ConsumerPresentFrame(buffer_idx, fence_val)) {
+                display_manager->PresentScanout(buffer_idx, fence_val);
+            }
+#else
             if (renderer->ConsumerPresentFrameGPU()) {
                 display_manager->PresentScanout();
             }
+#endif
         }
     }
 
@@ -257,6 +302,14 @@ void DisplayOutputSlot::Render(obs_source_t *pvw_source) {
     }
 
     if (obs_tex) {
+#ifdef _WIN32
+        // Producer: Submit frame (same-GPU shared texture + fence OR cross-GPU CPU bounce buffer)
+        // and wake the dedicated worker thread (which owns the scanout D3D11 context & VBlank sync).
+        if (renderer->ProducerSubmitFrame(obs_tex)) {
+            pending_frames.store(1, std::memory_order_release);
+            queue_cv.notify_one();
+        }
+#else
         // Producer: Copy frame on GPU (Zero-Copy) and notify consumer thread
         if (renderer->ProducerCopyFrameGPU(obs_tex)) {
             pending_frames = 1;
@@ -267,6 +320,7 @@ void DisplayOutputSlot::Render(obs_source_t *pvw_source) {
                 display_manager->PresentScanout();
             }
         }
+#endif
     }
 }
 
@@ -304,11 +358,26 @@ bool CleanOutputContext::Start() {
 }
 
 void CleanOutputContext::Stop() {
+    if (!active_ && !stopping_) {
+        bool any_slot_running = false;
+        for (const auto &slot : slots_) {
+            if (slot.active || slot.thread_running.load() || slot.pvw_texrender != nullptr) {
+                any_slot_running = true;
+                break;
+            }
+        }
+        if (!any_slot_running) {
+            return;
+        }
+    }
+
     stopping_ = true;
 
-    obs_enter_graphics();
-    obs_remove_main_rendered_callback(clean_output_main_rendered, this);
-    obs_leave_graphics();
+    if (active_) {
+        obs_enter_graphics();
+        obs_remove_main_rendered_callback(clean_output_main_rendered, this);
+        obs_leave_graphics();
+    }
 
     for (auto &slot : slots_) {
         slot.Stop();
@@ -473,57 +542,127 @@ static void clean_output_get_defaults(obs_data_t *settings) {
     }
 }
 
+static bool on_slot_target_modified(obs_properties_t *props, obs_property_t *, obs_data_t *settings) {
+    if (!props || !settings) return false;
+
+    bool changed = false;
+    for (size_t i = 0; i < MAX_DISPLAY_SLOTS; ++i) {
+        char target_key[32];
+        char source_key[32];
+        snprintf(target_key, sizeof(target_key), "out%zu_target", i + 1);
+        snprintf(source_key, sizeof(source_key), "out%zu_source", i + 1);
+
+        const char *target_val = obs_data_get_string(settings, target_key);
+        const bool enabled = (target_val && target_val[0] != '\0' && strcmp(target_val, "none") != 0);
+
+        obs_property_t *source_prop = obs_properties_get(props, source_key);
+        if (source_prop && obs_property_visible(source_prop) != enabled) {
+            obs_property_set_visible(source_prop, enabled);
+            changed = true;
+        }
+
+#ifndef _WIN32
+        char width_key[32], height_key[32], refresh_key[32];
+        snprintf(width_key, sizeof(width_key), "out%zu_width", i + 1);
+        snprintf(height_key, sizeof(height_key), "out%zu_height", i + 1);
+        snprintf(refresh_key, sizeof(refresh_key), "out%zu_refresh", i + 1);
+
+        for (const char *key : { width_key, height_key, refresh_key }) {
+            obs_property_t *p = obs_properties_get(props, key);
+            if (p && obs_property_visible(p) != enabled) {
+                obs_property_set_visible(p, enabled);
+                changed = true;
+            }
+        }
+#endif
+    }
+
+    return changed;
+}
+
 static obs_properties_t *clean_output_get_properties(void *) {
     obs_properties_t *props = obs_properties_create();
 
     try {
-        obs_properties_add_bool(props, "active", "Enable Direct Output (啟動硬體直輸出)");
-
         SpecialDisplayManager mgr;
         auto displays = mgr.EnumerateSpecializedDisplays();
 
+        // General settings group
+        obs_properties_t *general_group = obs_properties_create();
+        obs_properties_add_bool(general_group, "active", "Enable Direct Output (啟動硬體直輸出)");
+
+        char status_text[256];
+        if (displays.empty()) {
+#ifdef _WIN32
+            snprintf(status_text, sizeof(status_text),
+                "No Specialized Display detected. Please enable \"Remove display from desktop\" in Windows Display Settings first.\n"
+                "未偵測到專屬顯示器，請先於 Windows 顯示設定中開啟「從桌面移除顯示器」。");
+#else
+            snprintf(status_text, sizeof(status_text),
+                "No leasable Wayland DRM display detected.\n"
+                "未偵測到可租用的 Wayland DRM 顯示器。");
+#endif
+            obs_property_t *info = obs_properties_add_text(general_group, "display_status", status_text, OBS_TEXT_INFO);
+            obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
+        } else {
+            snprintf(status_text, sizeof(status_text),
+                "Detected %zu Specialized Display(s) (已偵測到 %zu 個專屬顯示器)",
+                displays.size(), displays.size());
+            obs_property_t *info = obs_properties_add_text(general_group, "display_status", status_text, OBS_TEXT_INFO);
+            obs_property_text_set_info_type(info, OBS_TEXT_INFO_NORMAL);
+        }
+
+        obs_properties_add_group(props, "general_group", "General (一般設定)", OBS_GROUP_NORMAL, general_group);
+
+        // Per-output grouped panels
         for (size_t i = 0; i < MAX_DISPLAY_SLOTS; ++i) {
+            char group_key[32];
+            char group_title[64];
             char target_key[32];
             char source_key[32];
-            char target_label[64];
-            char source_label[64];
 
+            snprintf(group_key, sizeof(group_key), "out%zu_group", i + 1);
+            snprintf(group_title, sizeof(group_title), "Output %zu (輸出 %zu)", i + 1, i + 1);
             snprintf(target_key, sizeof(target_key), "out%zu_target", i + 1);
             snprintf(source_key, sizeof(source_key), "out%zu_source", i + 1);
-            snprintf(target_label, sizeof(target_label), "Target Specialized Display %zu (目標螢幕 %zu)", i + 1, i + 1);
-            snprintf(source_label, sizeof(source_label), "Source Output %zu (畫面訊號 %zu)", i + 1, i + 1);
+
+            obs_properties_t *slot_group = obs_properties_create();
 
             obs_property_t *monitor_list = obs_properties_add_list(
-                props, target_key, target_label,
+                slot_group, target_key, "Target Display (目標螢幕)",
                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
             );
 
             obs_property_list_add_string(monitor_list, "None / Disabled (無輸出)", "none");
-            obs_property_list_add_string(monitor_list, "Auto-Detect First Specialized Display", "auto");
+            obs_property_list_add_string(monitor_list, "Auto-Detect First Display (自動偵測第一個專屬螢幕)", "auto");
 
-            if (!displays.empty()) {
-                for (auto const& disp : displays) {
-                    obs_property_list_add_string(monitor_list, disp.name.c_str(), disp.id.c_str());
-                }
+            for (auto const& disp : displays) {
+                obs_property_list_add_string(monitor_list, disp.name.c_str(), disp.id.c_str());
             }
 
+            obs_property_set_modified_callback(monitor_list, on_slot_target_modified);
+
             obs_property_t *source_list = obs_properties_add_list(
-                props, source_key, source_label,
+                slot_group, source_key, "Signal Source (畫面訊號)",
                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING
             );
             obs_property_list_add_string(source_list, "Program (PGM 主畫面)", "pgm");
             obs_property_list_add_string(source_list, "Preview (PVW 預覽畫面)", "pvw");
 
+#ifndef _WIN32
             char width_key[32], height_key[32], refresh_key[32];
             snprintf(width_key, sizeof(width_key), "out%zu_width", i + 1);
             snprintf(height_key, sizeof(height_key), "out%zu_height", i + 1);
             snprintf(refresh_key, sizeof(refresh_key), "out%zu_refresh", i + 1);
-            obs_properties_add_int(props, width_key, "Lease width (0 = monitor default)",
+            obs_properties_add_int(slot_group, width_key, "Lease Width (寬度，0 = 預設)",
                                    0, 16384, 1);
-            obs_properties_add_int(props, height_key, "Lease height (0 = monitor default)",
+            obs_properties_add_int(slot_group, height_key, "Lease Height (高度，0 = 預設)",
                                    0, 16384, 1);
-            obs_properties_add_int(props, refresh_key, "Lease refresh rate (Hz, 0 = default)",
+            obs_properties_add_int(slot_group, refresh_key, "Lease Refresh Rate Hz (更新率，0 = 預設)",
                                    0, 1000, 1);
+#endif
+
+            obs_properties_add_group(props, group_key, group_title, OBS_GROUP_NORMAL, slot_group);
         }
     } catch (...) {}
 
