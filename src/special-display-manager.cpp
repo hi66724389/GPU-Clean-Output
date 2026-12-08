@@ -2,6 +2,9 @@
 #include "special-display-manager.hpp"
 #include <Windows.Devices.Display.Core.Interop.h>
 #include <obs-module.h>
+#include <obs.h>
+#include <cmath>
+#include <limits>
 #include <iostream>
 
 using namespace winrt;
@@ -122,17 +125,62 @@ bool SpecialDisplayManager::TryApplyAndLock(winrt::Windows::Graphics::DirectX::D
         display_state_ = result.State();
         path_ = display_state_.ConnectTarget(target_);
 
-        // Query available hardware display modes and apply preferred resolution & refresh rate
+        // Lock explicit path constraints before querying modes (aligned with Microsoft DisplayCoreCustomCompositor)
+        try {
+            path_.IsInterlaced(false);
+            path_.Scaling(DisplayPathScaling::Identity);
+            path_.SourcePixelFormat(format);
+        } catch (...) {
+            blog(LOG_WARNING, "[GPU-Clean-Output] Could not preset path constraints before FindModes.");
+        }
+
+        // Determine target refresh rate (match OBS video FPS if available, else 60 Hz)
+        double targetRefreshHz = 60.0;
+        struct obs_video_info ovi;
+        if (obs_get_video_info(&ovi) && ovi.fps_den > 0 && ovi.fps_num > 0) {
+            targetRefreshHz = static_cast<double>(ovi.fps_num) / static_cast<double>(ovi.fps_den);
+        }
+
+        // Query available hardware display modes and pick progressive mode closest to target refresh rate
         try {
             auto modes = path_.FindModes(DisplayModeQueryOptions::OnlyPreferredResolution);
             if (modes.Size() == 0) {
                 modes = path_.FindModes(DisplayModeQueryOptions::None);
             }
             if (modes.Size() > 0) {
-                auto preferredMode = modes.GetAt(0);
-                path_.ApplyPropertiesFromMode(preferredMode);
-                blog(LOG_INFO, "[GPU-Clean-Output] Applied DisplayMode: %ux%u", 
-                    preferredMode.SourceResolution().Width, preferredMode.SourceResolution().Height);
+                DisplayModeInfo bestMode{ nullptr };
+                double bestDiff = (std::numeric_limits<double>::infinity)();
+
+                for (auto const& candidate : modes) {
+                    if (candidate.IsInterlaced()) {
+                        continue;
+                    }
+                    auto vSync = candidate.PresentationRate().VerticalSyncRate;
+                    double hz = (vSync.Denominator > 0)
+                        ? (static_cast<double>(vSync.Numerator) / static_cast<double>(vSync.Denominator))
+                        : 60.0;
+                    double diff = std::abs(hz - targetRefreshHz);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestMode = candidate;
+                    }
+                }
+
+                if (!bestMode) {
+                    bestMode = modes.GetAt(0);
+                }
+
+                path_.ApplyPropertiesFromMode(bestMode);
+                auto vSync = bestMode.PresentationRate().VerticalSyncRate;
+                double appliedHz = (vSync.Denominator > 0)
+                    ? (static_cast<double>(vSync.Numerator) / static_cast<double>(vSync.Denominator))
+                    : 0.0;
+                blog(LOG_INFO, "[GPU-Clean-Output] Selected DisplayMode: %ux%u @ %.2f Hz (Interlaced=%d, SourceFormat=%d)",
+                    bestMode.SourceResolution().Width,
+                    bestMode.SourceResolution().Height,
+                    appliedHz,
+                    bestMode.IsInterlaced() ? 1 : 0,
+                    static_cast<int>(bestMode.SourcePixelFormat()));
             }
         } catch (...) {
             blog(LOG_WARNING, "[GPU-Clean-Output] Could not query/apply explicit DisplayMode, using default.");
@@ -141,19 +189,36 @@ bool SpecialDisplayManager::TryApplyAndLock(winrt::Windows::Graphics::DirectX::D
         // Functionalize display state to ensure valid topology and wire format
         DisplayStateOperationResult funcResult = display_state_.TryFunctionalize(DisplayStateFunctionalizeOptions::None);
         if (funcResult.Status() != DisplayStateOperationStatus::Success) {
-            blog(LOG_WARNING, "[GPU-Clean-Output] TryFunctionalize status: %d", static_cast<int>(funcResult.Status()));
+            blog(LOG_WARNING, "[GPU-Clean-Output] TryFunctionalize status: %d (hr=0x%08X)",
+                static_cast<int>(funcResult.Status()),
+                static_cast<uint32_t>(funcResult.ExtendedErrorCode().value));
+        }
+
+        // Apply state to lock display exclusively and activate HDMI/DP timing output
+        DisplayStateOperationResult applyResult = display_state_.TryApply(DisplayStateApplyOptions::None);
+        if (applyResult.Status() != DisplayStateOperationStatus::Success) {
+            blog(LOG_ERROR, "[GPU-Clean-Output] TryApply failed with status: %d (hr=0x%08X)",
+                static_cast<int>(applyResult.Status()),
+                static_cast<uint32_t>(applyResult.ExtendedErrorCode().value));
+            return false;
+        }
+
+        // Re-read the actual negotiated DisplayState & DisplayPath approved by OS/driver
+        try {
+            auto readResult = display_manager_.TryAcquireTargetsAndReadCurrentState(targetsList);
+            if (readResult.ErrorCode() == DisplayManagerResult::Success && readResult.State()) {
+                display_state_ = readResult.State();
+                auto appliedPath = display_state_.GetPathForTarget(target_);
+                if (appliedPath) {
+                    path_ = appliedPath;
+                }
+            }
+        } catch (...) {
+            blog(LOG_WARNING, "[GPU-Clean-Output] Could not re-read applied DisplayState; continuing with current path.");
         }
 
         // Create DisplayDevice for scanout operations
         display_device_ = display_manager_.CreateDisplayDevice(target_.Adapter());
-
-        // Apply state to lock display exclusively and activate HDMI timing output
-        DisplayStateOperationResult applyResult = display_state_.TryApply(DisplayStateApplyOptions::None);
-        if (applyResult.Status() != DisplayStateOperationStatus::Success) {
-            blog(LOG_ERROR, "[GPU-Clean-Output] TryApply failed with status: %d", 
-                static_cast<int>(applyResult.Status()));
-            return false;
-        }
 
         auto mode = path_.SourceResolution();
         if (mode) {
@@ -164,41 +229,50 @@ bool SpecialDisplayManager::TryApplyAndLock(winrt::Windows::Graphics::DirectX::D
             height_ = 1080;
         }
 
-        // Create Primary Surface for Hardware Direct Scanout using matched pixel format
+        pixel_format_ = path_.SourcePixelFormat();
+        if (pixel_format_ == DirectXPixelFormat::Unknown) {
+            pixel_format_ = format;
+        }
+
+        // Create Double-Buffered Primary Surfaces matching the actual negotiated pixel format
         DisplayPrimaryDescription primaryDesc(
             width_,
             height_,
-            format,
+            pixel_format_,
             DirectXColorSpace::RgbFullG22NoneP709,
             false,
             { 1, 0 }
         );
 
-        surface_ = display_device_.CreatePrimary(target_, primaryDesc);
-        DisplaySource scanout_source = display_device_.CreateScanoutSource(target_);
-        scanout_ = display_device_.CreateSimpleScanout(scanout_source, surface_, 0, 1);
+        scanout_source_ = display_device_.CreateScanoutSource(target_);
         task_pool_ = display_device_.CreateTaskPool();
 
-        // Query IDisplayDeviceInterop to extract shared handle of DisplaySurface for D3D11 zero-copy interop
         winrt::com_ptr<IDisplayDeviceInterop> device_interop = display_device_.as<IDisplayDeviceInterop>();
-        if (device_interop && surface_) {
-            winrt::com_ptr<IInspectable> surface_inspectable = surface_.as<IInspectable>();
+        if (!device_interop) {
+            blog(LOG_ERROR, "[GPU-Clean-Output] Failed to query IDisplayDeviceInterop.");
+            return false;
+        }
+
+        for (size_t i = 0; i < SCANOUT_BUFFER_COUNT; ++i) {
+            surfaces_[i] = display_device_.CreatePrimary(target_, primaryDesc);
+            scanouts_[i] = display_device_.CreateSimpleScanout(scanout_source_, surfaces_[i], 0, 1);
+
+            winrt::com_ptr<IInspectable> surface_inspectable = surfaces_[i].as<IInspectable>();
             HRESULT hr = device_interop->CreateSharedHandle(
                 surface_inspectable.get(),
                 nullptr,
                 GENERIC_ALL,
                 nullptr,
-                &surface_shared_handle_
+                &surface_shared_handles_[i]
             );
-            if (FAILED(hr)) {
-                blog(LOG_ERROR, "[GPU-Clean-Output] CreateSharedHandle for DisplaySurface failed: 0x%08X", hr);
-            } else {
-                blog(LOG_INFO, "[GPU-Clean-Output] DisplaySurface shared handle created successfully.");
+            if (FAILED(hr) || !surface_shared_handles_[i]) {
+                blog(LOG_ERROR, "[GPU-Clean-Output] CreateSharedHandle for DisplaySurface[%zu] failed: 0x%08X", i, hr);
+                return false;
             }
         }
 
-        blog(LOG_INFO, "[GPU-Clean-Output] Specialized display successfully locked & scanout pipeline ready! Resolution: %ux%u, Format: %d", 
-            width_, height_, static_cast<int>(format));
+        blog(LOG_INFO, "[GPU-Clean-Output] Specialized display locked & double-buffered scanout ready! Resolution: %ux%u, Format: %d, Buffers: %zu",
+            width_, height_, static_cast<int>(pixel_format_), SCANOUT_BUFFER_COUNT);
         return true;
     }
     catch (const winrt::hresult_error& ex) {
@@ -208,14 +282,56 @@ bool SpecialDisplayManager::TryApplyAndLock(winrt::Windows::Graphics::DirectX::D
     }
 }
 
-void SpecialDisplayManager::PresentScanout() {
+bool SpecialDisplayManager::ImportFence(HANDLE fenceSharedHandle) {
     std::lock_guard<std::mutex> lock(render_mutex_);
-    if (!task_pool_ || !scanout_) return;
+    display_fence_ = nullptr;
+
+    if (!display_device_ || !fenceSharedHandle) {
+        return false;
+    }
+
+    try {
+        winrt::com_ptr<IDisplayDeviceInterop> device_interop = display_device_.as<IDisplayDeviceInterop>();
+        if (!device_interop) {
+            return false;
+        }
+
+        winrt::com_ptr<::IInspectable> fence_inspectable;
+        HRESULT hr = device_interop->OpenSharedHandle(
+            fenceSharedHandle,
+            IID_PPV_ARGS(fence_inspectable.put())
+        );
+        if (FAILED(hr) || !fence_inspectable) {
+            blog(LOG_WARNING, "[GPU-Clean-Output] IDisplayDeviceInterop::OpenSharedHandle for fence failed: 0x%08X", hr);
+            return false;
+        }
+
+        display_fence_ = fence_inspectable.as<DisplayFence>();
+        blog(LOG_INFO, "[GPU-Clean-Output] Imported shared D3D11 fence as WinRT DisplayFence for GPU-to-Scanout sync.");
+        return display_fence_ != nullptr;
+    } catch (const winrt::hresult_error& ex) {
+        blog(LOG_WARNING, "[GPU-Clean-Output] WinRT Exception in ImportFence: %ls (0x%08X)",
+            ex.message().c_str(), static_cast<uint32_t>(ex.code()));
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+void SpecialDisplayManager::PresentScanout(uint32_t bufferIndex, uint64_t fenceValue) {
+    std::lock_guard<std::mutex> lock(render_mutex_);
+    if (!task_pool_ || bufferIndex >= SCANOUT_BUFFER_COUNT || !scanouts_[bufferIndex]) return;
 
     try {
         DisplayTask task = task_pool_.CreateTask();
-        task.SetScanout(scanout_);
+        task.SetScanout(scanouts_[bufferIndex]);
+        if (display_fence_ && fenceValue > 0) {
+            task.SetWait(display_fence_, fenceValue);
+        }
         task_pool_.ExecuteTask(task);
+        if (scanout_source_) {
+            display_device_.WaitForVBlank(scanout_source_);
+        }
     } catch (const winrt::hresult_error& ex) {
         blog(LOG_ERROR, "[GPU-Clean-Output] WinRT Exception in PresentScanout: %ls (0x%08X)", 
             ex.message().c_str(), static_cast<uint32_t>(ex.code()));
@@ -243,15 +359,18 @@ void SpecialDisplayManager::Release() {
         blog(LOG_WARNING, "[GPU-Clean-Output] Could not apply unattached state during release.");
     }
 
-    if (surface_shared_handle_) {
-        CloseHandle(surface_shared_handle_);
-        surface_shared_handle_ = NULL;
+    for (size_t i = 0; i < SCANOUT_BUFFER_COUNT; ++i) {
+        if (surface_shared_handles_[i]) {
+            CloseHandle(surface_shared_handles_[i]);
+            surface_shared_handles_[i] = NULL;
+        }
+        try { scanouts_[i] = nullptr; } catch (...) {}
+        try { surfaces_[i] = nullptr; } catch (...) {}
     }
 
-    try { task_ = nullptr; } catch (...) {}
+    try { display_fence_ = nullptr; } catch (...) {}
     try { task_pool_ = nullptr; } catch (...) {}
-    try { scanout_ = nullptr; } catch (...) {}
-    try { surface_ = nullptr; } catch (...) {}
+    try { scanout_source_ = nullptr; } catch (...) {}
     try { path_ = nullptr; } catch (...) {}
     try { display_state_ = nullptr; } catch (...) {}
     try { display_device_ = nullptr; } catch (...) {}

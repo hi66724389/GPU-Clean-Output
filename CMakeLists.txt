@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16...3.28)
 
-project(gpu-clean-output VERSION 1.0.1 LANGUAGES C CXX)
+project(gpu-clean-output VERSION 1.0.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -130,6 +130,7 @@ endif()
 if(WIN32)
     target_link_libraries(gpu-clean-output PRIVATE
         d3d11.lib
+        d3dcompiler.lib
         dxgi.lib
         dxguid.lib
         windowsapp.lib

@@ -71,12 +71,34 @@ bool DisplayOutputSlot::Start() {
         return false;
     }
 
-    HANDLE surface_handle = display_manager->GetSurfaceSharedHandle();
-    if (!surface_handle || !renderer->BindScanoutTarget(surface_handle)) {
-        blog(LOG_ERROR, "[GPU-Clean-Output] Slot %d: Failed to bind scanout target", index + 1);
+    const size_t surface_count = display_manager->GetSurfaceCount();
+    HANDLE surface_handles[SCANOUT_BUFFER_COUNT] = {};
+    bool handles_ok = (surface_count > 0 && surface_count <= SCANOUT_BUFFER_COUNT);
+    for (size_t i = 0; handles_ok && i < surface_count; ++i) {
+        surface_handles[i] = display_manager->GetSurfaceSharedHandle(i);
+        if (!surface_handles[i]) {
+            handles_ok = false;
+        }
+    }
+
+    if (!handles_ok || !renderer->BindScanoutTargets(surface_handles, surface_count)) {
+        blog(LOG_ERROR, "[GPU-Clean-Output] Slot %d: Failed to bind double-buffered scanout targets", index + 1);
         renderer->Cleanup();
         display_manager->Release();
         return false;
+    }
+
+    HANDLE fence_handle = renderer->GetScanoutFenceHandle();
+    if (fence_handle) {
+        display_manager->ImportFence(fence_handle);
+    }
+
+    // Enter OBS graphics context so gs_get_device_obj() is valid even when Start() is triggered from Qt UI thread
+    obs_enter_graphics();
+    bool gpu_shared_ok = renderer->InitializeGPUSharedTexture();
+    obs_leave_graphics();
+    if (!gpu_shared_ok) {
+        blog(LOG_INFO, "[GPU-Clean-Output] Slot %d: Using safe CPU-staged -> GPU 3D RTV scanout path.", index + 1);
     }
 #else
     if (!display_manager->TryApplyAndLock(mode_width, mode_height, mode_refresh_millihertz)) {
@@ -90,12 +112,12 @@ bool DisplayOutputSlot::Start() {
         display_manager->Release();
         return false;
     }
-#endif
 
     // Initialize GPU Zero-Copy Shared Surface
     if (!renderer->InitializeGPUSharedTexture()) {
         blog(LOG_WARNING, "[GPU-Clean-Output] Slot %d: GPU Zero-Copy texture init warning, using staging fallback.", index + 1);
     }
+#endif
 
     // Launch Consumer worker thread
     thread_running = true;
@@ -147,6 +169,13 @@ void DisplayOutputSlot::Stop() {
 }
 
 void DisplayOutputSlot::WorkerThreadLoop() {
+#ifdef _WIN32
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+        // Apartment already initialized on this thread
+    }
+#endif
     blog(LOG_INFO, "[GPU-Clean-Output] Slot %d ultra-low latency consumer thread started.", index + 1);
 
     while (thread_running) {
@@ -177,9 +206,17 @@ void DisplayOutputSlot::WorkerThreadLoop() {
                 break;
             }
 
+#ifdef _WIN32
+            uint32_t buffer_idx = 0;
+            uint64_t fence_val = 0;
+            if (renderer->ConsumerPresentFrame(buffer_idx, fence_val)) {
+                display_manager->PresentScanout(buffer_idx, fence_val);
+            }
+#else
             if (renderer->ConsumerPresentFrameGPU()) {
                 display_manager->PresentScanout();
             }
+#endif
         }
     }
 
@@ -257,6 +294,14 @@ void DisplayOutputSlot::Render(obs_source_t *pvw_source) {
     }
 
     if (obs_tex) {
+#ifdef _WIN32
+        // Producer: Submit frame (same-GPU shared texture + fence OR cross-GPU CPU bounce buffer)
+        // and wake the dedicated worker thread (which owns the scanout D3D11 context & VBlank sync).
+        if (renderer->ProducerSubmitFrame(obs_tex)) {
+            pending_frames.store(1, std::memory_order_release);
+            queue_cv.notify_one();
+        }
+#else
         // Producer: Copy frame on GPU (Zero-Copy) and notify consumer thread
         if (renderer->ProducerCopyFrameGPU(obs_tex)) {
             pending_frames = 1;
@@ -267,6 +312,7 @@ void DisplayOutputSlot::Render(obs_source_t *pvw_source) {
                 display_manager->PresentScanout();
             }
         }
+#endif
     }
 }
 

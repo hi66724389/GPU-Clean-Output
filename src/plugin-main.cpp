@@ -35,7 +35,7 @@ static void on_frontend_event(enum obs_frontend_event event, void *private_data)
 }
 
 MODULE_EXPORT bool obs_module_load(void) {
-    blog(LOG_INFO, "[GPU-Clean-Output] Loading GPU Clean Output Plugin v1.0.1...");
+    blog(LOG_INFO, "[GPU-Clean-Output] Loading GPU Clean Output Plugin v1.0.2...");
 
     obs_register_output(&clean_output_info);
     obs_register_source(&clean_output_source_info);
